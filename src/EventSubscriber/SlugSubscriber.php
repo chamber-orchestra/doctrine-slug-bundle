@@ -14,10 +14,10 @@ namespace ChamberOrchestra\DoctrineSlugBundle\EventSubscriber;
 use ChamberOrchestra\DoctrineSlugBundle\Exception\RuntimeException;
 use ChamberOrchestra\DoctrineSlugBundle\Mapping\Configuration\SlugConfiguration;
 use ChamberOrchestra\DoctrineSlugBundle\Slug\Generator\GeneratorInterface;
+use ChamberOrchestra\DoctrineSlugBundle\Util\RealClass;
 use ChamberOrchestra\MetadataBundle\EventSubscriber\AbstractDoctrineListener;
 use ChamberOrchestra\MetadataBundle\Helper\MetadataArgs;
 use Doctrine\Bundle\DoctrineBundle\Attribute\AsDoctrineListener;
-use Doctrine\Common\Util\ClassUtils;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\EntityRepository;
 use Doctrine\ORM\Event\OnFlushEventArgs;
@@ -109,7 +109,7 @@ class SlugSubscriber extends AbstractDoctrineListener
      */
     private function generate(EntityManagerInterface $em, object $entity, array $mapping): string
     {
-        $meta = $em->getClassMetadata(ClassUtils::getClass($entity));
+        $meta = $em->getClassMetadata(RealClass::of($entity));
         $raw = $meta->getFieldValue($entity, $mapping['source']);
         $value = \is_string($raw) ? $raw : (string) ($raw instanceof \Stringable ? $raw : '');
         $slug = $this->generator->generate($value, $mapping['separator'], $mapping['length']);
@@ -126,7 +126,7 @@ class SlugSubscriber extends AbstractDoctrineListener
         $fieldName = $mapping['fieldName'];
 
         /** @var EntityRepository<object> $er */
-        $er = $em->getRepository($class = ClassUtils::getClass($entity));
+        $er = $em->getRepository($class = RealClass::of($entity));
         $qb = $er->createQueryBuilder('n');
         $escapedSlug = \str_replace(['%', '_'], ['\\%', '\\_'], $preferredSlug);
         $qb->select('n.'.$fieldName.' as slug')
@@ -171,7 +171,7 @@ class SlugSubscriber extends AbstractDoctrineListener
 
     private function setFieldValue(EntityManagerInterface $em, object $entity, string $fieldName, ?string $slug): void
     {
-        $meta = $em->getClassMetadata($class = ClassUtils::getClass($entity));
+        $meta = $em->getClassMetadata($class = RealClass::of($entity));
         $meta->setFieldValue($entity, $fieldName, $slug);
 
         if (null !== $slug) {
