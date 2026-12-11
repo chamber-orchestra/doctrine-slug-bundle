@@ -17,7 +17,9 @@ use Doctrine\ORM\Tools\SchemaTool;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
 use Tests\Integrational\Fixtures\Entity\Post;
 use Tests\Integrational\Fixtures\Entity\PostShortSlug;
+use Tests\Integrational\Fixtures\Entity\PostTinySlug;
 use Tests\Integrational\Fixtures\Entity\PostUpdateSlug;
+use Tests\Integrational\QueryLog;
 
 final class SlugSubscriberWorkflowTest extends KernelTestCase
 {
@@ -33,6 +35,7 @@ final class SlugSubscriberWorkflowTest extends KernelTestCase
             $this->em->getClassMetadata(Post::class),
             $this->em->getClassMetadata(PostShortSlug::class),
             $this->em->getClassMetadata(PostUpdateSlug::class),
+            $this->em->getClassMetadata(PostTinySlug::class),
         ];
         $tool->dropSchema($classes);
         $tool->createSchema($classes);
@@ -250,6 +253,82 @@ final class SlugSubscriberWorkflowTest extends KernelTestCase
         $this->em->flush();
 
         self::assertSame('hello-worl', $post->getSlug());
+    }
+
+    private function tiny(string $name): PostTinySlug
+    {
+        $post = new PostTinySlug();
+        $post->setName($name);
+        $this->em->persist($post);
+
+        return $post;
+    }
+
+    /** @return list<array{sql: string, params: array<mixed>}> */
+    private function selects(): array
+    {
+        return \array_values(\array_filter(QueryLog::$statements, static fn (array $q): bool => \str_starts_with($q['sql'], 'SELECT') && \str_contains($q['sql'], 'FROM PostTinySlug')));
+    }
+
+    public function testShortColumnDoesNotScanUnrelatedSlugs(): void
+    {
+        $table = $this->em->getClassMetadata(PostTinySlug::class)->getTableName();
+        $this->em->getConnection()->executeStatement('INSERT INTO '.$table." (name, slug) VALUES ('x', 'a-1')");
+        for ($i = 0; $i < 300; ++$i) {
+            $this->em->getConnection()->executeStatement('INSERT INTO '.$table." (name, slug) VALUES ('x', 'z".\sprintf('%04d', $i)."')");
+        }
+        QueryLog::$statements = [];
+
+        $post = $this->tiny('a');
+        $this->em->flush();
+
+        self::assertSame('a', $post->getSlug());
+        $selects = $this->selects();
+        self::assertCount(1, $selects);
+        self::assertStringNotContainsStringIgnoringCase('like', $selects[0]['sql']);
+        self::assertLessThanOrEqual(64, \count($selects[0]['params']), 'only a bounded set of candidates is looked up');
+    }
+
+    public function testShortColumnCollisionsAndSameFlushCandidates(): void
+    {
+        $this->em->getConnection()->executeStatement('INSERT INTO '.$this->em->getClassMetadata(PostTinySlug::class)->getTableName()." (name, slug) VALUES ('x', 'a'), ('x', 'a-1'), ('x', 'a-2')");
+        $posts = [$this->tiny('a'), $this->tiny('a'), $this->tiny('a')];
+        $this->em->flush();
+
+        self::assertSame(['a-3', 'a-4', 'a-5'], \array_map(static fn ($p) => $p->getSlug(), $posts));
+    }
+
+    public function testShortColumnSuffixGrowthStaysWithinLength(): void
+    {
+        $posts = [];
+        for ($i = 0; $i < 30; ++$i) {
+            $posts[] = $this->tiny('abcdefgh');
+        }
+        $this->em->flush();
+
+        $slugs = \array_map(static fn ($p) => $p->getSlug(), $posts);
+        self::assertCount(30, \array_unique($slugs));
+        foreach ($slugs as $slug) {
+            self::assertLessThanOrEqual(5, \mb_strlen($slug));
+        }
+        self::assertContains('abc-9', $slugs);
+        self::assertContains('ab-10', $slugs);
+    }
+
+    public function testManyCollisionsUseFewBoundedQueries(): void
+    {
+        $table = $this->em->getClassMetadata(PostTinySlug::class)->getTableName();
+        $this->em->getConnection()->executeStatement('INSERT INTO '.$table." (name, slug) VALUES ('x', 'a')");
+        for ($i = 1; $i <= 40; ++$i) {
+            $this->em->getConnection()->executeStatement('INSERT INTO '.$table." (name, slug) VALUES ('x', 'a-".$i."')");
+        }
+        QueryLog::$statements = [];
+        // a-10..a-40 exceed the length of 5 only at a-1000; here 'a-41' is the first free slug
+        $post = $this->tiny('a');
+        $this->em->flush();
+
+        self::assertSame('a-41', $post->getSlug());
+        self::assertLessThanOrEqual(4, \count($this->selects()));
     }
 
     private function table(): string

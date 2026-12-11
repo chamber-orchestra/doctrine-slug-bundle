@@ -102,7 +102,7 @@ final class SlugSubscriberTest extends TestCase
         $query->method('getArrayResult')->willReturn($slugRows);
 
         $expr = $this->createStub(Expr::class);
-        $expr->method('like')->willReturn($this->createStub(Expr\Comparison::class));
+        $expr->method('in')->willReturn($this->createStub(Expr\Func::class));
 
         $queryBuilder = $this->createStub(QueryBuilder::class);
         $queryBuilder->method('select')->willReturnSelf();

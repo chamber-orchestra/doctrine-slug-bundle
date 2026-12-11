@@ -17,6 +17,9 @@ use Doctrine\Bundle\DoctrineBundle\DoctrineBundle;
 use Symfony\Bundle\FrameworkBundle\FrameworkBundle;
 use Symfony\Bundle\FrameworkBundle\Kernel\MicroKernelTrait;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
+
+use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
+
 use Symfony\Component\HttpKernel\Kernel;
 
 final class TestKernel extends Kernel
@@ -56,6 +59,11 @@ final class TestKernel extends Kernel
                 ],
             ],
         ]);
+        $container->services()
+            ->set('test.query_log', QueryLog::class)
+            ->set('test.query_log_middleware', \Doctrine\DBAL\Logging\Middleware::class)
+            ->args([service('test.query_log')])
+            ->tag('doctrine.middleware');
         $container->extension('chamber_orchestra_metadata', []);
         $container->extension('chamber_orchestra_doctrine_slug', []);
     }

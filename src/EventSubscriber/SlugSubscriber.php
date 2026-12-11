@@ -18,6 +18,7 @@ use ChamberOrchestra\DoctrineSlugBundle\Util\RealClass;
 use ChamberOrchestra\MetadataBundle\EventSubscriber\AbstractDoctrineListener;
 use ChamberOrchestra\MetadataBundle\Helper\MetadataArgs;
 use Doctrine\Bundle\DoctrineBundle\Attribute\AsDoctrineListener;
+use Doctrine\DBAL\ArrayParameterType;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\EntityRepository;
 use Doctrine\ORM\Event\OnFlushEventArgs;
@@ -129,59 +130,56 @@ class SlugSubscriber extends AbstractDoctrineListener
     private function makeUniqueSlug(EntityManagerInterface $em, object $entity, array $mapping, string $preferredSlug): string
     {
         $fieldName = $mapping['fieldName'];
-
-        /** @var EntityRepository<object> $er */
-        $er = $em->getRepository($class = RealClass::of($entity));
-        $qb = $er->createQueryBuilder('n');
         $length = $mapping['length'];
-        // Suffixed candidates are truncated ("abcdefgh-1" for "abcdefghij"), so they do not start with
-        // $preferredSlug. Look up the shortest base any candidate within $maxIterations can have.
-        // shortcut: a column shorter than the suffix makes the prefix empty and scans the whole column.
-        $prefix = $preferredSlug;
-        if (null !== $length) {
-            $keep = \max(0, $length - \mb_strlen($mapping['separator']) - \strlen((string) self::MAX_ITERATIONS));
-            $prefix = \mb_substr($preferredSlug, 0, $keep);
-        }
-        $escapedSlug = \str_replace(['%', '_'], ['\\%', '\\_'], $prefix);
-        $qb->select('n.'.$fieldName.' as slug')
-            ->where($qb->expr()->like('n.'.$fieldName, ':prefix'))
-            ->setParameter('prefix', $escapedSlug.'%');
-        $result = $qb->getQuery()->getArrayResult();
+        $class = RealClass::of($entity);
+        $taken = \array_flip($this->persisted[$class][$fieldName] ?? []);
 
-        $persisted = $this->persisted[$class] ?? [];
-        $persistedSlugs = $persisted[$fieldName] ?? [];
-        $persistedSlugs = \array_filter($persistedSlugs, static fn (string $s): bool => \str_starts_with($s, $prefix));
-        /** @var list<string> $slugs */
-        $slugs = \array_merge($persistedSlugs, \array_column($result, 'slug'));
-
-        if (!\count($slugs)) {
-            return $preferredSlug;
-        }
-
-        $slugMap = \array_flip($slugs);
-        $i = 0;
+        // Look up the real candidates (preferred, then suffixed ones) in growing batches with an indexable
+        // equality IN (...); a prefix LIKE degenerates to '%' on short columns and loads the whole column.
         $maxIterations = self::MAX_ITERATIONS;
-        $slug = $preferredSlug;
-        while (isset($slugMap[$slug])) {
-            if ($i >= $maxIterations) {
-                throw new RuntimeException(\sprintf('Could not generate a unique slug for "%s" after %d attempts.', $preferredSlug, $maxIterations));
-            }
-
-            $suffix = $mapping['separator'].++$i;
-
-            if (null !== $length) {
-                if (\mb_strlen($suffix) > $length) {
-                    throw new RuntimeException(\sprintf('Slug column length %d is too short for suffix "%s".', $length, $suffix));
+        $i = 0;
+        $size = 8;
+        while ($i <= $maxIterations) {
+            $batch = [];
+            $tooShort = null;
+            for ($n = 0; $n < $size && $i <= $maxIterations; ++$n, ++$i) {
+                $suffix = $i > 0 ? $mapping['separator'].$i : '';
+                if (null !== $length && \mb_strlen($suffix) > $length) {
+                    $tooShort = $suffix;
+                    break;
                 }
-                $len = \mb_strlen($preferredSlug);
-                $excess = (int) \max(0, $len + \mb_strlen($suffix) - $length);
-                $slug = \mb_substr($preferredSlug, 0, $len - $excess).$suffix;
-            } else {
-                $slug = $preferredSlug.$suffix;
+                $candidate = $preferredSlug.$suffix;
+                if (null !== $length && \mb_strlen($candidate) > $length) {
+                    $candidate = \mb_substr($preferredSlug, 0, \mb_strlen($preferredSlug) - (\mb_strlen($candidate) - $length)).$suffix;
+                }
+                $batch[] = $candidate;
             }
+
+            $free = \array_values(\array_filter($batch, static fn (string $c): bool => !isset($taken[$c])));
+            if ([] !== $free) {
+                /** @var EntityRepository<object> $er */
+                $er = $em->getRepository($class);
+                $qb = $er->createQueryBuilder('n');
+                $qb->select('n.'.$fieldName.' as slug')
+                    ->where($qb->expr()->in('n.'.$fieldName, ':candidates'))
+                    ->setParameter('candidates', $free, ArrayParameterType::STRING);
+                /** @var list<string> $rows */
+                $rows = \array_column($qb->getQuery()->getArrayResult(), 'slug');
+                $found = \array_flip($rows);
+                foreach ($free as $candidate) {
+                    if (!isset($found[$candidate])) {
+                        return $candidate;
+                    }
+                }
+            }
+
+            if (null !== $tooShort) {
+                throw new RuntimeException(\sprintf('Slug column length %d is too short for suffix "%s".', $length, $tooShort));
+            }
+            $size *= 2;
         }
 
-        return $slug;
+        throw new RuntimeException(\sprintf('Could not generate a unique slug for "%s" after %d attempts.', $preferredSlug, $maxIterations));
     }
 
     private function setFieldValue(EntityManagerInterface $em, object $entity, string $fieldName, ?string $slug): void
