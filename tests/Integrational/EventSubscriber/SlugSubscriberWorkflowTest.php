@@ -256,4 +256,51 @@ final class SlugSubscriberWorkflowTest extends KernelTestCase
     {
         return $this->em->getClassMetadata(PostShortSlug::class)->getTableName();
     }
+
+    public function testUniqueViolationClosesEntityManagerAndFreshOneStartsClean(): void
+    {
+        $connection = $this->em->getConnection();
+
+        // Simulates a concurrent writer winning the race: takes the generated slug after the subscriber chose it.
+        $table = $this->em->getClassMetadata(Post::class)->getTableName();
+        $racer = new class($connection, $table) {
+            public function __construct(private readonly \Doctrine\DBAL\Connection $connection, private readonly string $table)
+            {
+            }
+
+            public function onFlush(\Doctrine\ORM\Event\OnFlushEventArgs $args): void
+            {
+                $this->connection->insert($this->table, ['name' => 'racer', 'slug' => 'hello-world']);
+            }
+        };
+        $this->em->getEventManager()->addEventListener(['onFlush'], $racer);
+
+        $post = new Post();
+        $post->setName('Hello World');
+        $this->em->persist($post);
+
+        try {
+            $this->em->flush();
+            self::fail('Expected a unique violation.');
+        } catch (\Doctrine\DBAL\Exception\UniqueConstraintViolationException) {
+        }
+
+        self::assertFalse($this->em->isOpen());
+        $this->em->getEventManager()->removeEventListener(['onFlush'], $racer); // the event manager is shared with the fresh EM
+
+        // The retry boundary is a fresh EntityManager; nothing from the failed flush may leak into it.
+        $fresh = self::getContainer()->get('doctrine')->resetManager();
+        self::assertTrue($fresh->isOpen());
+        // onFlush runs before the ORM opens its transaction, so only the racer's row exists.
+        self::assertSame(1, (int) $fresh->getConnection()->fetchOne('SELECT COUNT(*) FROM '.$table));
+
+        $retry = new Post();
+        $retry->setName('Hello World');
+        $fresh->persist($retry);
+        $fresh->flush();
+
+        self::assertSame('hello-world-1', $retry->getSlug());
+        self::assertSame(2, (int) $fresh->getConnection()->fetchOne('SELECT COUNT(*) FROM '.$table));
+        $this->em = $fresh;
+    }
 }

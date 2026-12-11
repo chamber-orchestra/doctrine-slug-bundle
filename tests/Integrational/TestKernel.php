@@ -39,9 +39,11 @@ final class TestKernel extends Kernel
             'secret' => 'test_secret',
             'test' => true,
         ]);
+        // Set SLUG_TEST_DATABASE_URL (e.g. a PostgreSQL URL) to run the integration suite on a real server.
+        $container->parameters()->set('sqlite_url', 'sqlite:///:memory:');
         $container->extension('doctrine', [
             'dbal' => [
-                'url' => 'sqlite:///:memory:',
+                'url' => '%env(default:sqlite_url:SLUG_TEST_DATABASE_URL)%',
             ],
             'orm' => [
                 'mappings' => [
