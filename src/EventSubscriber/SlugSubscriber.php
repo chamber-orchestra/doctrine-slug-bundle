@@ -33,6 +33,8 @@ class SlugSubscriber extends AbstractDoctrineListener
     /** @var array<string, array<string, list<string>>> */
     private array $persisted = [];
 
+    private const MAX_ITERATIONS = 1000;
+
     public function __construct(
         private readonly GeneratorInterface $generator,
     ) {
@@ -41,6 +43,9 @@ class SlugSubscriber extends AbstractDoctrineListener
     public function onFlush(OnFlushEventArgs $args): void
     {
         $em = $args->getObjectManager();
+
+        // a previous flush may have failed before postFlush(); never reuse its candidates
+        $this->persisted = [];
 
         $changes = \array_merge(
             $this->getScheduledEntityUpdates($em, $class = SlugConfiguration::class),
@@ -128,15 +133,23 @@ class SlugSubscriber extends AbstractDoctrineListener
         /** @var EntityRepository<object> $er */
         $er = $em->getRepository($class = RealClass::of($entity));
         $qb = $er->createQueryBuilder('n');
-        $escapedSlug = \str_replace(['%', '_'], ['\\%', '\\_'], $preferredSlug);
+        $length = $mapping['length'];
+        // Suffixed candidates are truncated ("abcdefgh-1" for "abcdefghij"), so they do not start with
+        // $preferredSlug. Look up the shortest base any candidate within $maxIterations can have.
+        // shortcut: a column shorter than the suffix makes the prefix empty and scans the whole column.
+        $prefix = $preferredSlug;
+        if (null !== $length) {
+            $keep = \max(0, $length - \mb_strlen($mapping['separator']) - \strlen((string) self::MAX_ITERATIONS));
+            $prefix = \mb_substr($preferredSlug, 0, $keep);
+        }
+        $escapedSlug = \str_replace(['%', '_'], ['\\%', '\\_'], $prefix);
         $qb->select('n.'.$fieldName.' as slug')
             ->where($qb->expr()->like('n.'.$fieldName, ':prefix'))
             ->setParameter('prefix', $escapedSlug.'%');
-        $result = $qb->getQuery()->useQueryCache(false)->getArrayResult();
+        $result = $qb->getQuery()->getArrayResult();
 
         $persisted = $this->persisted[$class] ?? [];
         $persistedSlugs = $persisted[$fieldName] ?? [];
-        $prefix = $preferredSlug;
         $persistedSlugs = \array_filter($persistedSlugs, static fn (string $s): bool => \str_starts_with($s, $prefix));
         /** @var list<string> $slugs */
         $slugs = \array_merge($persistedSlugs, \array_column($result, 'slug'));
@@ -147,8 +160,7 @@ class SlugSubscriber extends AbstractDoctrineListener
 
         $slugMap = \array_flip($slugs);
         $i = 0;
-        $maxIterations = 1000;
-        $length = $mapping['length'];
+        $maxIterations = self::MAX_ITERATIONS;
         $slug = $preferredSlug;
         while (isset($slugMap[$slug])) {
             if ($i >= $maxIterations) {
@@ -158,6 +170,9 @@ class SlugSubscriber extends AbstractDoctrineListener
             $suffix = $mapping['separator'].++$i;
 
             if (null !== $length) {
+                if (\mb_strlen($suffix) > $length) {
+                    throw new RuntimeException(\sprintf('Slug column length %d is too short for suffix "%s".', $length, $suffix));
+                }
                 $len = \mb_strlen($preferredSlug);
                 $excess = (int) \max(0, $len + \mb_strlen($suffix) - $length);
                 $slug = \mb_substr($preferredSlug, 0, $len - $excess).$suffix;

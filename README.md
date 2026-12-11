@@ -126,3 +126,13 @@ composer cs-check   # Verify code style (dry-run)
 [MIT](LICENSE)
 
 
+
+## Uniqueness guarantee and concurrency
+
+Uniqueness is checked with a `SELECT` during `onFlush` (plus slugs assigned earlier in the same flush),
+including truncated suffixed candidates (`abcdefgh-1` for a `length: 10` column). The check is not atomic:
+two concurrent transactions can still pick the same slug, and the **unique database constraint is the real
+guarantee** (keep `unique: true`). A violation surfaces as `UniqueConstraintViolationException` and the
+EntityManager is closed by Doctrine, so do not flush it again. Retry the whole operation (load, persist,
+flush) on a fresh EntityManager at the outer boundary, e.g. in a message handler or controller wrapper.
+Slug state is reset at the start of every flush, so a failed flush leaves nothing behind.

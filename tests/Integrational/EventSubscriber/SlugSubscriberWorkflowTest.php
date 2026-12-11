@@ -11,6 +11,7 @@ declare(strict_types=1);
 
 namespace Tests\Integrational\EventSubscriber;
 
+use ChamberOrchestra\DoctrineSlugBundle\EventSubscriber\SlugSubscriber;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Tools\SchemaTool;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
@@ -175,5 +176,84 @@ final class SlugSubscriberWorkflowTest extends KernelTestCase
         $slugs = \array_map(static fn (Post $p) => $p->getSlug(), $posts);
         self::assertCount(5, \array_unique($slugs), 'All slugs in a batch must be unique.');
         self::assertSame('same-title', $slugs[0]);
+    }
+
+    private function short(string $name): PostShortSlug
+    {
+        $post = new PostShortSlug();
+        $post->setName($name);
+        $this->em->persist($post);
+
+        return $post;
+    }
+
+    public function testTruncatedCandidatesAreUniqueInOneFlush(): void
+    {
+        $posts = [$this->short('Hello World'), $this->short('Hello World'), $this->short('Hello World')];
+        $this->em->flush();
+
+        self::assertSame(['hello-worl', 'hello-wo-1', 'hello-wo-2'], \array_map(static fn ($p) => $p->getSlug(), $posts));
+    }
+
+    public function testTruncatedCandidatesAreUniqueAcrossFlushes(): void
+    {
+        $slugs = [];
+        for ($i = 0; $i < 3; ++$i) {
+            $slugs[] = $this->short('Hello World')->getSlug();
+            $this->em->flush();
+        }
+        $slugs = \array_map(static fn ($p) => $p, $slugs);
+
+        $all = \array_column($this->em->getRepository(PostShortSlug::class)->createQueryBuilder('p')->select('p.slug')->getQuery()->getArrayResult(), 'slug');
+        \sort($all);
+        self::assertSame(['hello-wo-1', 'hello-wo-2', 'hello-worl'], $all);
+    }
+
+    public function testExistingTruncatedSuffixedSlugIsNotReused(): void
+    {
+        $this->em->getConnection()->executeStatement('INSERT INTO '.$this->table()." (name, slug) VALUES ('x', 'abcdefghij'), ('y', 'abcdefgh-1')");
+        $post = $this->short('abcdefghijkl');
+        $this->em->flush();
+
+        self::assertSame('abcdefgh-2', $post->getSlug());
+    }
+
+    public function testSuffixGrowthPastNineStaysWithinLength(): void
+    {
+        $posts = [];
+        for ($i = 0; $i < 13; ++$i) {
+            $posts[] = $this->short('Hello World');
+        }
+        $this->em->flush();
+
+        $slugs = \array_map(static fn ($p) => $p->getSlug(), $posts);
+        self::assertCount(13, \array_unique($slugs));
+        foreach ($slugs as $slug) {
+            self::assertLessThanOrEqual(10, \mb_strlen($slug));
+        }
+        self::assertContains('hello-w-10', $slugs);
+    }
+
+    public function testStaleStateFromFailedFlushIsDiscarded(): void
+    {
+        $found = null;
+        foreach ($this->em->getEventManager()->getAllListeners() as $listeners) {
+            foreach ($listeners as $l) {
+                $found ??= $l instanceof SlugSubscriber ? $l : null;
+            }
+        }
+        self::assertNotNull($found);
+        // what a flush that failed before postFlush() leaves behind
+        (new \ReflectionProperty($found, 'persisted'))->setValue($found, [PostShortSlug::class => ['slug' => ['hello-worl']]]);
+
+        $post = $this->short('Hello World');
+        $this->em->flush();
+
+        self::assertSame('hello-worl', $post->getSlug());
+    }
+
+    private function table(): string
+    {
+        return $this->em->getClassMetadata(PostShortSlug::class)->getTableName();
     }
 }
