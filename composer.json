@@ -30,7 +30,7 @@
   ],
   "require": {
     "php": "^8.5",
-    "chamber-orchestra/metadata-bundle": "8.1.*",
+    "chamber-orchestra/metadata-bundle": "8.2.*",
     "symfony/string": "8.1.*",
     "symfony/translation-contracts": "^3.7"
   },
