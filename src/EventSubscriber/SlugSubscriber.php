@@ -26,15 +26,18 @@ use Doctrine\ORM\Events;
 
 /**
  * @phpstan-import-type SlugMapping from SlugConfiguration
+ *
+ * @phpstan-type PendingSlug array{MetadataArgs, SlugMapping, string}
  */
 #[AsDoctrineListener(event: Events::onFlush)]
 #[AsDoctrineListener(event: Events::postFlush)]
 class SlugSubscriber extends AbstractDoctrineListener
 {
-    /** @var array<string, array<string, list<string>>> */
+    /** @var array<string, array<string, array<int|string, true>>> */
     private array $persisted = [];
 
     private const MAX_ITERATIONS = 1000;
+    private const INSERT_BATCH_SIZE = 256;
 
     public function __construct(
         private readonly GeneratorInterface $generator,
@@ -48,13 +51,27 @@ class SlugSubscriber extends AbstractDoctrineListener
         // a previous flush may have failed before postFlush(); never reuse its candidates
         $this->persisted = [];
 
-        $changes = \array_merge(
-            $this->getScheduledEntityUpdates($em, $class = SlugConfiguration::class),
-            $this->getScheduledEntityInsertions($em, $class)
-        );
-
-        foreach ($changes as $change) {
+        foreach ($this->getScheduledEntityUpdates($em, SlugConfiguration::class) as $change) {
             $this->process($change);
+        }
+
+        $insertions = $this->getScheduledEntityInsertions($em, SlugConfiguration::class);
+        $batch = \count($insertions) > 1;
+        $pending = [];
+        foreach ($insertions as $change) {
+            $item = $this->process($change, $batch);
+            if (null === $item) {
+                continue;
+            }
+            $class = RealClass::of($change->entity);
+            $pending[$class][] = $item;
+            if (self::INSERT_BATCH_SIZE === \count($pending[$class])) {
+                $this->assignBatch($em, $class, $pending[$class]);
+                unset($pending[$class]);
+            }
+        }
+        foreach ($pending as $class => $items) {
+            $this->assignBatch($em, $class, $items);
         }
     }
 
@@ -63,7 +80,8 @@ class SlugSubscriber extends AbstractDoctrineListener
         $this->persisted = [];
     }
 
-    private function process(MetadataArgs $args): void
+    /** @return PendingSlug|null */
+    private function process(MetadataArgs $args, bool $batch = false): ?array
     {
         $em = $args->entityManager;
         $entity = $args->entity;
@@ -75,7 +93,8 @@ class SlugSubscriber extends AbstractDoctrineListener
 
         $needRecomputeChangeSet = false;
         \assert($config instanceof SlugConfiguration);
-        foreach ($config->getSluggableFields() as $field => $mapping) {
+        $fields = $config->getSluggableFields();
+        foreach ($fields as $field => $mapping) {
             // use changed value first
             if (!isset($changeSet[$mapping['source']])) {
                 continue;
@@ -102,11 +121,43 @@ class SlugSubscriber extends AbstractDoctrineListener
                 continue;
             }
 
-            $this->setFieldValue($em, $entity, $mapping['fieldName'], $this->generate($em, $entity, $mapping));
+            $preferred = $this->generate($em, $entity, $mapping);
+            // Multiple mappings can depend on each other. Resolve those immediately in mapping order.
+            if ($batch && 1 === \count($fields)) {
+                return [$args, $mapping, $preferred];
+            }
+            $this->setFieldValue($em, $entity, $mapping['fieldName'], $this->makeUniqueSlug($em, $entity, $mapping, $preferred));
         }
 
         if ($needRecomputeChangeSet) {
             $uow->recomputeSingleEntityChangeSet($meta, $entity);
+        }
+
+        return null;
+    }
+
+    /**
+     * @param class-string                $class
+     * @param non-empty-list<PendingSlug> $items
+     */
+    private function assignBatch(EntityManagerInterface $em, string $class, array $items): void
+    {
+        $field = $items[0][1]['fieldName'];
+        $preferredSlugs = \array_values(\array_unique(\array_column($items, 2)));
+        $found = $this->findTaken($em, $class, $field, $preferredSlugs);
+        $uow = $em->getUnitOfWork();
+        $checked = [];
+        foreach ($items as [$args, $mapping, $preferred]) {
+            // Bound the extra cache even when every preferred slug has a long collision chain.
+            if (\count($checked) > self::MAX_ITERATIONS) {
+                $checked = [];
+            }
+            // Resolve collisions in insertion order: an earlier suffix can take a later preferred slug.
+            $slug = isset($found[$preferred]) || isset($this->persisted[$class][$field][$preferred])
+                ? $this->makeUniqueSlug($em, $args->entity, $mapping, $preferred, $checked)
+                : $preferred;
+            $this->setFieldValue($em, $args->entity, $field, $slug);
+            $uow->recomputeSingleEntityChangeSet($args->getClassMetadata(), $args->entity);
         }
     }
 
@@ -118,21 +169,23 @@ class SlugSubscriber extends AbstractDoctrineListener
         $meta = $em->getClassMetadata(RealClass::of($entity));
         $raw = $meta->getFieldValue($entity, $mapping['source']);
         $value = \is_string($raw) ? $raw : (string) ($raw instanceof \Stringable ? $raw : '');
-        $slug = $this->generator->generate($value, $mapping['separator'], $mapping['length']);
-        $slug = $this->makeUniqueSlug($em, $entity, $mapping, $slug);
 
-        return $slug;
+        $slug = $this->generator->generate($value, $mapping['separator'], $mapping['length']);
+        $length = $mapping['length'];
+
+        return null !== $length && \mb_strlen($slug) > $length ? \mb_substr($slug, 0, $length) : $slug;
     }
 
     /**
-     * @param SlugMapping $mapping
+     * @param SlugMapping             $mapping
+     * @param array<int|string, bool> $checked Database occupancy shared only by inserts of the same class and field
      */
-    private function makeUniqueSlug(EntityManagerInterface $em, object $entity, array $mapping, string $preferredSlug): string
+    private function makeUniqueSlug(EntityManagerInterface $em, object $entity, array $mapping, string $preferredSlug, array &$checked = []): string
     {
         $fieldName = $mapping['fieldName'];
         $length = $mapping['length'];
         $class = RealClass::of($entity);
-        $taken = \array_flip($this->persisted[$class][$fieldName] ?? []);
+        $taken = $this->persisted[$class][$fieldName] ?? [];
 
         // Look up the real candidates (preferred, then suffixed ones) in growing batches with an indexable
         // equality IN (...); a prefix LIKE degenerates to '%' on short columns and loads the whole column.
@@ -155,33 +208,21 @@ class SlugSubscriber extends AbstractDoctrineListener
                 $batch[] = $candidate;
             }
 
-            $free = \array_values(\array_filter($batch, static fn (string $c): bool => !isset($taken[$c])));
-            if ([] !== $free) {
-                /** @var EntityRepository<object> $er */
-                $er = $em->getRepository($class);
-                $qb = $er->createQueryBuilder('n');
-                $qb->select('n.'.$fieldName.' as slug')
-                    ->where($qb->expr()->in('n.'.$fieldName, ':candidates'))
-                    ->setParameter('candidates', $free, ArrayParameterType::STRING);
-                $uow = $em->getUnitOfWork();
-                if ($uow->isScheduledForUpdate($entity)) {
-                    // Exclude only this row, including when the identifier spans multiple fields.
-                    $meta = $em->getClassMetadata($class);
-                    $other = $qb->expr()->orX();
-                    foreach ($uow->getEntityIdentifier($entity) as $field => $value) {
-                        $parameter = 'current_'.$field;
-                        $other->add($qb->expr()->neq('n.'.$field, ':'.$parameter));
-                        $qb->setParameter($parameter, $value, $meta->getTypeOfField($field));
-                    }
-                    $qb->andWhere($other);
+            $unknown = [];
+            foreach ($batch as $candidate) {
+                if (!isset($taken[$candidate]) && !isset($checked[$candidate])) {
+                    $unknown[] = $candidate;
                 }
-                /** @var list<string> $rows */
-                $rows = \array_column($qb->getQuery()->getArrayResult(), 'slug');
-                $found = \array_flip($rows);
-                foreach ($free as $candidate) {
-                    if (!isset($found[$candidate])) {
-                        return $candidate;
-                    }
+            }
+            if ([] !== $unknown) {
+                $found = $this->findTaken($em, $class, $fieldName, $unknown, $entity);
+                foreach ($unknown as $candidate) {
+                    $checked[$candidate] = isset($found[$candidate]);
+                }
+            }
+            foreach ($batch as $candidate) {
+                if (!isset($taken[$candidate]) && !$checked[$candidate]) {
+                    return $candidate;
                 }
             }
 
@@ -194,13 +235,45 @@ class SlugSubscriber extends AbstractDoctrineListener
         throw new RuntimeException(\sprintf('Could not generate a unique slug for "%s" after %d attempts.', $preferredSlug, $maxIterations));
     }
 
+    /**
+     * @param class-string $class
+     * @param list<string> $candidates
+     *
+     * @return array<int|string, true>
+     */
+    private function findTaken(EntityManagerInterface $em, string $class, string $fieldName, array $candidates, ?object $entity = null): array
+    {
+        /** @var EntityRepository<object> $er */
+        $er = $em->getRepository($class);
+        $qb = $er->createQueryBuilder('n');
+        $qb->select('n.'.$fieldName.' as slug')
+            ->where($qb->expr()->in('n.'.$fieldName, ':candidates'))
+            ->setParameter('candidates', $candidates, ArrayParameterType::STRING);
+        $uow = $em->getUnitOfWork();
+        if (null !== $entity && $uow->isScheduledForUpdate($entity)) {
+            // Exclude only this row, including when the identifier spans multiple fields.
+            $meta = $em->getClassMetadata($class);
+            $other = $qb->expr()->orX();
+            foreach ($uow->getEntityIdentifier($entity) as $field => $value) {
+                $parameter = 'current_'.$field;
+                $other->add($qb->expr()->neq('n.'.$field, ':'.$parameter));
+                $qb->setParameter($parameter, $value, $meta->getTypeOfField($field));
+            }
+            $qb->andWhere($other);
+        }
+        /** @var list<string> $rows */
+        $rows = \array_column($qb->getQuery()->getArrayResult(), 'slug');
+
+        return \array_fill_keys($rows, true);
+    }
+
     private function setFieldValue(EntityManagerInterface $em, object $entity, string $fieldName, ?string $slug): void
     {
         $meta = $em->getClassMetadata($class = RealClass::of($entity));
         $meta->setFieldValue($entity, $fieldName, $slug);
 
         if (null !== $slug) {
-            $this->persisted[$class][$fieldName][] = $slug;
+            $this->persisted[$class][$fieldName][$slug] = true;
         }
     }
 }

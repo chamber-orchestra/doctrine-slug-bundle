@@ -16,6 +16,7 @@ use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Tools\SchemaTool;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
 use Tests\Integrational\Fixtures\Entity\Post;
+use Tests\Integrational\Fixtures\Entity\PostComposite;
 use Tests\Integrational\Fixtures\Entity\PostShortSlug;
 use Tests\Integrational\Fixtures\Entity\PostTinySlug;
 use Tests\Integrational\Fixtures\Entity\PostUpdateSlug;
@@ -33,6 +34,7 @@ final class SlugSubscriberWorkflowTest extends KernelTestCase
         $tool = new SchemaTool($this->em);
         $classes = [
             $this->em->getClassMetadata(Post::class),
+            $this->em->getClassMetadata(PostComposite::class),
             $this->em->getClassMetadata(PostShortSlug::class),
             $this->em->getClassMetadata(PostUpdateSlug::class),
             $this->em->getClassMetadata(PostTinySlug::class),
@@ -148,6 +150,26 @@ final class SlugSubscriberWorkflowTest extends KernelTestCase
         self::assertSame('hello-world-2', $third->getSlug());
     }
 
+    public function testCompositeIdentifierExcludesOnlyTheUpdatedRowAfterBatchInsert(): void
+    {
+        $first = new PostComposite('A', 1, 'Main');
+        $second = new PostComposite('A', 2, 'Other');
+        $third = new PostComposite('B', 2, 'Main');
+        foreach ([$first, $second, $third] as $post) {
+            $this->em->persist($post);
+        }
+        $this->em->flush();
+        $second->name = 'Main';
+        $this->em->flush();
+        $second->name = 'Main!';
+        $this->em->flush();
+        $this->em->clear();
+
+        self::assertSame('main', $first->slug);
+        self::assertSame('main-1', $third->slug);
+        self::assertSame('main-2', $this->em->find(PostComposite::class, ['tenant' => 'A', 'sequence' => 2])->slug);
+    }
+
     public function testSlugUniquenessTrimsToLength(): void
     {
         $first = new PostShortSlug();
@@ -204,6 +226,77 @@ final class SlugSubscriberWorkflowTest extends KernelTestCase
         $this->em->flush();
 
         self::assertSame('custom-slug', $post->getSlug());
+    }
+
+    public function testDistinctInsertsUseBoundedQueriesWithoutChangingSlugOrder(): void
+    {
+        $posts = [];
+        for ($i = 0; $i < 257; ++$i) {
+            $posts[] = $this->tiny('a'.$i);
+        }
+        QueryLog::$statements = [];
+        $this->em->flush();
+
+        self::assertCount(2, $this->selects());
+        foreach ($this->selects() as $select) {
+            self::assertLessThanOrEqual(256, \count($select['params']));
+        }
+        self::assertSame(
+            \array_map(static fn (int $i): string => 'a'.$i, \range(0, 256)),
+            \array_map(static fn (PostTinySlug $post): string => $post->getSlug(), $posts),
+        );
+    }
+
+    public function testBatchSelectsAreScopedToClassAndReservationsFollowFlushOrder(): void
+    {
+        $this->tiny('x');
+        $this->em->flush();
+
+        $first = $this->tiny('x');
+        $anotherClass = $this->short('x');
+        $literalSuffix = $this->tiny('x-1');
+        $last = $this->tiny('x');
+        $number = $this->tiny('123');
+        $this->em->flush();
+
+        self::assertSame('x-1', $first->getSlug());
+        self::assertSame('x', $anotherClass->getSlug());
+        self::assertSame('x-1-1', $literalSuffix->getSlug());
+        self::assertSame('x-2', $last->getSlug());
+        self::assertSame('123', $number->getSlug());
+    }
+
+    public function testOneLookupForOneHundredFreshSlugs(): void
+    {
+        for ($i = 0; $i < 100; ++$i) {
+            $this->tiny((string) $i);
+        }
+        QueryLog::$statements = [];
+        $this->em->flush();
+
+        self::assertCount(1, $this->selects());
+        self::assertCount(100, $this->selects()[0]['params']);
+    }
+
+    public function testRepeatedInsertsShareSuffixLookupsAndResetAfterFlush(): void
+    {
+        $this->tiny('x');
+        $this->em->flush();
+
+        QueryLog::$statements = [];
+        $posts = [];
+        for ($i = 0; $i < 100; ++$i) {
+            $posts[] = $this->tiny('x');
+        }
+        $this->em->flush();
+        self::assertSame('x-1', $posts[0]->getSlug());
+        self::assertSame('x-100', $posts[99]->getSlug());
+        self::assertLessThanOrEqual(5, \count($this->selects()));
+
+        $next = $this->tiny('x');
+        $this->tiny('other');
+        $this->em->flush();
+        self::assertSame('x-101', $next->getSlug());
     }
 
     public function testMultipleBatchUniqueness(): void
@@ -289,7 +382,7 @@ final class SlugSubscriberWorkflowTest extends KernelTestCase
         }
         self::assertNotNull($found);
         // what a flush that failed before postFlush() leaves behind
-        (new \ReflectionProperty($found, 'persisted'))->setValue($found, [PostShortSlug::class => ['slug' => ['hello-worl']]]);
+        (new \ReflectionProperty($found, 'persisted'))->setValue($found, [PostShortSlug::class => ['slug' => ['hello-worl' => true]]]);
 
         $post = $this->short('Hello World');
         $this->em->flush();

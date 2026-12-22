@@ -129,9 +129,14 @@ composer cs-check   # Verify code style (dry-run)
 
 ## Uniqueness guarantee and concurrency
 
-Uniqueness is checked with a `SELECT` during `onFlush` (plus slugs assigned earlier in the same flush),
-including truncated suffixed candidates (`abcdefgh-1` for a `length: 10` column). The check is not atomic:
-two concurrent transactions can still pick the same slug, and the **unique database constraint is the real
+During `onFlush`, inserts with one slug mapping share an indexed `IN` lookup for up to 256
+preferred slugs per entity class. For example, 100 new posts with distinct, unused slugs
+need one uniqueness query. Larger flushes continue in batches. Collisions trigger additional
+lookups for suffixes in insertion order, including truncated candidates such as `abcdefgh-1`
+for a `length: 10` column. Updates exclude their own identifier, including composite keys.
+Multiple slug mappings on one entity are resolved in mapping order.
+
+Two concurrent transactions can still pick the same slug. The **unique database constraint is the real
 guarantee** (keep `unique: true`). A violation surfaces as `UniqueConstraintViolationException` and the
 EntityManager is closed by Doctrine, so do not flush it again. Retry the whole operation (load, persist,
 flush) on a fresh EntityManager at the outer boundary, e.g. in a message handler or controller wrapper.

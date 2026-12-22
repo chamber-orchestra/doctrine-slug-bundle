@@ -26,7 +26,7 @@ final class SlugSubscriberTest extends TestCase
     public function testPostFlushClearsPersistedSlugs(): void
     {
         $subscriber = new SlugSubscriber($this->createStub(GeneratorInterface::class));
-        $this->setPersisted($subscriber, ['Class' => ['slug' => ['hello']]]);
+        $this->setPersisted($subscriber, ['Class' => ['slug' => ['hello' => true]]]);
 
         $subscriber->postFlush();
 
@@ -36,7 +36,7 @@ final class SlugSubscriberTest extends TestCase
     public function testMakeUniqueSlugAppendsSuffixes(): void
     {
         $subscriber = new SlugSubscriber($this->createStub(GeneratorInterface::class));
-        $this->setPersisted($subscriber, [SlugSubscriberEntity::class => ['slug' => ['hello']]]);
+        $this->setPersisted($subscriber, [SlugSubscriberEntity::class => ['slug' => ['hello' => true]]]);
 
         $em = $this->createEntityManagerWithSlugs([
             ['slug' => 'hello'],
