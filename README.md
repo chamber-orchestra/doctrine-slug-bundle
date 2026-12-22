@@ -130,14 +130,17 @@ composer cs-check   # Verify code style (dry-run)
 ## Uniqueness guarantee and concurrency
 
 During `onFlush`, inserts with one slug mapping share an indexed `IN` lookup for up to 256
-preferred slugs per entity class. For example, 100 new posts with distinct, unused slugs
-need one uniqueness query. Larger flushes continue in batches. The first two rounds of
-suffix checks also share lookups. If 100 distinct preferred slugs are all in use and
-their first suffixes are free, the flush needs two uniqueness queries. If all first
-suffixes are also occupied but the second choices are free, it needs three. Deeper
-collisions use growing candidate windows. Suffixes are assigned in insertion order,
-including truncated candidates such as `abcdefgh-1`
-for a `length: 10` column. Updates exclude their own identifier, including composite keys.
+preferred slugs per entity class. Larger flushes continue in batches. Updating a batch
+of rows with native integer IDs (`integer` or `smallint`) also reads the owner of each
+slug, so each row can retain its own value. Composite and other identifiers keep their
+individual exclusion queries. Updates reserve their slugs before inserts.
+
+For example, 100 different free names require one uniqueness query. If the bases
+are in use and their first suffixes are free, the flush needs two. When many names
+still collide, the subscriber shares up to eight rounds of suffix checks within
+a bounded cache. Sparse or deeper collisions use growing candidate windows. Slugs
+are assigned in scheduling order, including truncated candidates such as
+`abcdefgh-1` for a `length: 10` column.
 Multiple slug mappings on one entity are resolved in mapping order.
 
 Two concurrent transactions can still pick the same slug. The **unique database constraint is the real

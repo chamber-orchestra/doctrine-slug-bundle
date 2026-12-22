@@ -19,6 +19,7 @@ use ChamberOrchestra\MetadataBundle\EventSubscriber\AbstractDoctrineListener;
 use ChamberOrchestra\MetadataBundle\Helper\MetadataArgs;
 use Doctrine\Bundle\DoctrineBundle\Attribute\AsDoctrineListener;
 use Doctrine\DBAL\ArrayParameterType;
+use Doctrine\DBAL\Types\Types;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\EntityRepository;
 use Doctrine\ORM\Event\OnFlushEventArgs;
@@ -37,7 +38,8 @@ class SlugSubscriber extends AbstractDoctrineListener
     private array $persisted = [];
 
     private const MAX_ITERATIONS = 1000;
-    private const INSERT_BATCH_SIZE = 256;
+    private const BATCH_SIZE = 256;
+    private const MAX_PREFETCH_ROUNDS = 8;
 
     public function __construct(
         private readonly GeneratorInterface $generator,
@@ -51,27 +53,55 @@ class SlugSubscriber extends AbstractDoctrineListener
         // a previous flush may have failed before postFlush(); never reuse its candidates
         $this->persisted = [];
 
-        foreach ($this->getScheduledEntityUpdates($em, SlugConfiguration::class) as $change) {
-            $this->process($change);
+        $this->processChanges($em, $this->getScheduledEntityUpdates($em, SlugConfiguration::class), true);
+        $this->processChanges($em, $this->getScheduledEntityInsertions($em, SlugConfiguration::class), false);
+    }
+
+    /** @param MetadataArgs[] $changes */
+    private function processChanges(EntityManagerInterface $em, array $changes, bool $updates): void
+    {
+        if (\count($changes) <= 1) {
+            foreach ($changes as $change) {
+                $this->process($change);
+            }
+
+            return;
         }
 
-        $insertions = $this->getScheduledEntityInsertions($em, SlugConfiguration::class);
-        $batch = \count($insertions) > 1;
         $pending = [];
-        foreach ($insertions as $change) {
-            $item = $this->process($change, $batch);
+        $identifiers = [];
+        foreach ($changes as $change) {
+            $class = RealClass::of($change->entity);
+            if ($updates) {
+                $meta = $change->getClassMetadata();
+                $key = $meta->isIdentifierComposite ? null : $meta->getSingleIdentifierFieldName();
+                // Only compare native integer owners. Other identifiers keep the
+                // row-specific DQL exclusion, including composite and custom types.
+                if (null === $key || !\in_array($meta->getTypeOfField($key), [Types::INTEGER, Types::SMALLINT], true)
+                    || !\is_int($em->getUnitOfWork()->getEntityIdentifier($change->entity)[$key])) {
+                    // Assigned IDs may mix integers and numeric strings in one class.
+                    // Resolve earlier rows before this one takes a preferred slug.
+                    if (isset($pending[$class])) {
+                        $this->assignBatch($em, $class, $pending[$class], $identifiers[$class]);
+                        unset($pending[$class]);
+                    }
+                    $this->process($change);
+                    continue;
+                }
+                $identifiers[$class] = $key;
+            }
+            $item = $this->process($change, true);
             if (null === $item) {
                 continue;
             }
-            $class = RealClass::of($change->entity);
             $pending[$class][] = $item;
-            if (self::INSERT_BATCH_SIZE === \count($pending[$class])) {
-                $this->assignBatch($em, $class, $pending[$class]);
+            if (self::BATCH_SIZE === \count($pending[$class])) {
+                $this->assignBatch($em, $class, $pending[$class], $identifiers[$class] ?? null);
                 unset($pending[$class]);
             }
         }
         foreach ($pending as $class => $items) {
-            $this->assignBatch($em, $class, $items);
+            $this->assignBatch($em, $class, $items, $identifiers[$class] ?? null);
         }
     }
 
@@ -140,28 +170,37 @@ class SlugSubscriber extends AbstractDoctrineListener
      * @param class-string                $class
      * @param non-empty-list<PendingSlug> $items
      */
-    private function assignBatch(EntityManagerInterface $em, string $class, array $items): void
+    private function assignBatch(EntityManagerInterface $em, string $class, array $items, ?string $identifier): void
     {
         $field = $items[0][1]['fieldName'];
         $bases = \array_column($items, 2);
         $preferredSlugs = \array_values(\array_unique($bases));
-        $found = $this->findTaken($em, $class, $field, $preferredSlugs);
+        $found = $this->findTaken($em, $class, $field, $preferredSlugs, identifier: $identifier);
         $uow = $em->getUnitOfWork();
+        $owners = [];
+        if (null !== $identifier) {
+            foreach ($items as [$args]) {
+                /** @var int $id */
+                $id = $uow->getEntityIdentifier($args->entity)[$identifier];
+                $owners[] = $id;
+            }
+        }
         $checked = [];
         $next = [];
         if ([] !== $found || \count($preferredSlugs) !== \count($items) || isset($this->persisted[$class][$field])) {
-            $checked = $this->prefetchSuffixes($em, $class, $items[0][1], $bases, $found);
+            $checked = $this->prefetchSuffixes($em, $class, $items[0][1], $bases, $found, $identifier, $owners);
         }
-        foreach ($items as [$args, $mapping, $preferred]) {
+        foreach ($items as $key => [$args, $mapping, $preferred]) {
             // Bound the extra cache even when every preferred slug has a long collision chain.
             if (\count($checked) > self::MAX_ITERATIONS) {
                 $checked = [];
             }
             // Resolve collisions in insertion order: an earlier suffix can take a later preferred slug.
             $slug = $preferred;
-            if (isset($found[$preferred]) || isset($this->persisted[$class][$field][$preferred])) {
-                $next[$preferred] ??= 1;
-                $slug = $this->makeUniqueSlug($em, $args->entity, $mapping, $preferred, $checked, $next[$preferred]);
+            if ((isset($found[$preferred]) && $found[$preferred] !== ($owners[$key] ?? null)) || isset($this->persisted[$class][$field][$preferred])) {
+                // An earlier update may have skipped a suffix owned by this row.
+                $next[$preferred] = null === $identifier ? ($next[$preferred] ?? 1) : 1;
+                $slug = $this->makeUniqueSlug($em, $args->entity, $mapping, $preferred, $checked, $next[$preferred], $identifier);
             }
             $this->setFieldValue($em, $args->entity, $field, $slug);
             $uow->recomputeSingleEntityChangeSet($args->getClassMetadata(), $args->entity);
@@ -170,30 +209,34 @@ class SlugSubscriber extends AbstractDoctrineListener
 
     /**
      * Prefetch one suffix per expected collision together, without reserving it.
-     * The second round checks the next choices if the first ones were taken.
+     * Keep looking in parallel while several bases still collide and the cache has room.
      * Longer chains use the existing exponentially growing lookup windows.
      *
-     * @param class-string            $class
-     * @param SlugMapping             $mapping
-     * @param list<string>            $preferred
-     * @param array<int|string, true> $found
+     * @param class-string                $class
+     * @param SlugMapping                 $mapping
+     * @param list<string>                $preferred
+     * @param array<int|string, true|int> $found
+     * @param list<int>                   $owners
      *
-     * @return array<int|string, bool>
+     * @return array<int|string, bool|int>
      */
-    private function prefetchSuffixes(EntityManagerInterface $em, string $class, array $mapping, array $preferred, array $found): array
+    private function prefetchSuffixes(EntityManagerInterface $em, string $class, array $mapping, array $preferred, array $found, ?string $identifier, array $owners): array
     {
         $field = $mapping['fieldName'];
         $pending = [];
-        foreach ($preferred as $base) {
-            if (isset($found[$base]) || isset($this->persisted[$class][$field][$base])) {
-                $pending[] = $base;
+        foreach ($preferred as $key => $base) {
+            if ((isset($found[$base]) && $found[$base] !== ($owners[$key] ?? null)) || isset($this->persisted[$class][$field][$base])) {
+                $pending[$key] = $base;
             }
             $found[$base] = true;
         }
 
         $checked = [];
         $offsets = [];
-        for ($round = 0; $round < 2 && [] !== $pending; ++$round) {
+        for ($round = 0; $round < self::MAX_PREFETCH_ROUNDS && [] !== $pending; ++$round) {
+            if (($round >= 2 && \count($pending) < 3) || \count($checked) + \count($pending) > self::MAX_ITERATIONS) {
+                break;
+            }
             $suffixes = [];
             foreach ($pending as $key => $base) {
                 $offsets[$base] ??= 0;
@@ -205,12 +248,12 @@ class SlugSubscriber extends AbstractDoctrineListener
             if ([] === $suffixes) {
                 break;
             }
-            $blocked = $this->findTaken($em, $class, $field, \array_values(\array_unique($suffixes)));
+            $blocked = $this->findTaken($em, $class, $field, \array_values(\array_unique($suffixes)), identifier: $identifier);
             $retry = [];
             foreach ($suffixes as $key => $candidate) {
-                $checked[$candidate] = isset($blocked[$candidate]);
-                if ($checked[$candidate] || isset($this->persisted[$class][$field][$candidate])) {
-                    $retry[] = $pending[$key];
+                $checked[$candidate] = $blocked[$candidate] ?? false;
+                if ((isset($blocked[$candidate]) && $blocked[$candidate] !== ($owners[$key] ?? null)) || isset($this->persisted[$class][$field][$candidate])) {
+                    $retry[$key] = $pending[$key];
                 }
             }
             $pending = $retry;
@@ -253,9 +296,9 @@ class SlugSubscriber extends AbstractDoctrineListener
     }
 
     /**
-     * @param SlugMapping             $mapping
-     * @param array<int|string, bool> $checked Database occupancy shared only by inserts of the same class and field
-     * @param int                     $next    Lowest index not yet consumed by this base in the batch
+     * @param SlugMapping                 $mapping
+     * @param array<int|string, bool|int> $checked Database occupancy or owner ID within this batch
+     * @param int                         $next    Lowest index not yet consumed by this base in the batch
      */
     private function makeUniqueSlug(
         EntityManagerInterface $em,
@@ -264,11 +307,13 @@ class SlugSubscriber extends AbstractDoctrineListener
         string $preferredSlug,
         array &$checked = [],
         int &$next = 0,
+        ?string $identifier = null,
     ): string {
         $fieldName = $mapping['fieldName'];
         $length = $mapping['length'];
         $class = RealClass::of($entity);
         $taken = $this->persisted[$class][$fieldName] ?? [];
+        $owner = null === $identifier ? null : $em->getUnitOfWork()->getEntityIdentifier($entity)[$identifier];
 
         // Look up the real candidates (preferred, then suffixed ones) in growing batches with an indexable
         // equality IN (...); a prefix LIKE degenerates to '%' on short columns and loads the whole column.
@@ -284,7 +329,7 @@ class SlugSubscriber extends AbstractDoctrineListener
                     $tooShort = $mapping['separator'].$i;
                     break;
                 }
-                if (isset($taken[$candidate]) || ($checked[$candidate] ?? false)) {
+                if (isset($taken[$candidate]) || (false !== ($checked[$candidate] ?? false) && $checked[$candidate] !== $owner)) {
                     continue;
                 }
                 // A previously verified candidate is usable once all earlier ones are taken.
@@ -303,13 +348,13 @@ class SlugSubscriber extends AbstractDoctrineListener
                 }
             }
             if ([] !== $unknown) {
-                $found = $this->findTaken($em, $class, $fieldName, $unknown, $entity);
+                $found = $this->findTaken($em, $class, $fieldName, $unknown, $entity, $identifier);
                 foreach ($unknown as $candidate) {
-                    $checked[$candidate] = isset($found[$candidate]);
+                    $checked[$candidate] = $found[$candidate] ?? false;
                 }
             }
             foreach ($batch as $index => $candidate) {
-                if (!$checked[$candidate]) {
+                if (false === $checked[$candidate] || $checked[$candidate] === $owner) {
                     $next = $index + 1;
 
                     return $candidate;
@@ -329,9 +374,9 @@ class SlugSubscriber extends AbstractDoctrineListener
      * @param class-string $class
      * @param list<string> $candidates
      *
-     * @return array<int|string, true>
+     * @return array<int|string, true|int>
      */
-    private function findTaken(EntityManagerInterface $em, string $class, string $fieldName, array $candidates, ?object $entity = null): array
+    private function findTaken(EntityManagerInterface $em, string $class, string $fieldName, array $candidates, ?object $entity = null, ?string $identifier = null): array
     {
         /** @var EntityRepository<object> $er */
         $er = $em->getRepository($class);
@@ -340,6 +385,18 @@ class SlugSubscriber extends AbstractDoctrineListener
             ->where($qb->expr()->in('n.'.$fieldName, ':candidates'))
             ->setParameter('candidates', $candidates, ArrayParameterType::STRING);
         $uow = $em->getUnitOfWork();
+        if (null !== $identifier) {
+            $qb->addSelect('n.'.$identifier.' AS ownerId');
+            /** @var list<array{slug: string, ownerId: int}> $rows */
+            $rows = $qb->getQuery()->getArrayResult();
+            $owners = [];
+            foreach ($rows as $row) {
+                // Duplicate data must never be treated as owned exclusively by this row.
+                $owners[$row['slug']] = isset($owners[$row['slug']]) ? true : $row['ownerId'];
+            }
+
+            return $owners;
+        }
         if (null !== $entity && $uow->isScheduledForUpdate($entity)) {
             // Exclude only this row, including when the identifier spans multiple fields.
             $meta = $em->getClassMetadata($class);

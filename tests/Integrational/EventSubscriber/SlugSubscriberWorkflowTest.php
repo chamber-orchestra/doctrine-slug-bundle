@@ -16,6 +16,7 @@ use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Tools\SchemaTool;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
 use Tests\Integrational\Fixtures\Entity\Post;
+use Tests\Integrational\Fixtures\Entity\PostAssignedId;
 use Tests\Integrational\Fixtures\Entity\PostComposite;
 use Tests\Integrational\Fixtures\Entity\PostShortSlug;
 use Tests\Integrational\Fixtures\Entity\PostTinySlug;
@@ -34,6 +35,7 @@ final class SlugSubscriberWorkflowTest extends KernelTestCase
         $tool = new SchemaTool($this->em);
         $classes = [
             $this->em->getClassMetadata(Post::class),
+            $this->em->getClassMetadata(PostAssignedId::class),
             $this->em->getClassMetadata(PostComposite::class),
             $this->em->getClassMetadata(PostShortSlug::class),
             $this->em->getClassMetadata(PostUpdateSlug::class),
@@ -161,6 +163,7 @@ final class SlugSubscriberWorkflowTest extends KernelTestCase
         $this->em->flush();
         $second->name = 'Main';
         $this->em->flush();
+        $first->name = 'Main!';
         $second->name = 'Main!';
         $this->em->flush();
         $this->em->clear();
@@ -264,6 +267,99 @@ final class SlugSubscriberWorkflowTest extends KernelTestCase
         self::assertSame('x-1-1', $literalSuffix->getSlug());
         self::assertSame('x-2', $last->getSlug());
         self::assertSame('123', $number->getSlug());
+    }
+
+    public function testBulkRenamesShareThePreferredLookupWithoutStealingAnotherRowsSlug(): void
+    {
+        $posts = [];
+        foreach (\range(0, 99) as $i) {
+            $post = new PostUpdateSlug();
+            $post->setName('Post '.$i);
+            $this->em->persist($post);
+            $posts[] = $post;
+        }
+        $this->em->flush();
+        foreach ($posts as $i => $post) {
+            $post->setName(0 === $i % 2 ? 'Post '.$i.'!' : 'Renamed '.$i);
+        }
+
+        QueryLog::$statements = [];
+        $this->em->flush();
+        self::assertCount(1, \array_filter(QueryLog::$statements, static fn (array $q): bool => \str_starts_with($q['sql'], 'SELECT')));
+        foreach ($posts as $i => $post) {
+            self::assertSame((0 === $i % 2 ? 'post-' : 'renamed-').$i, $post->getSlug());
+        }
+
+        $posts[0]->setName('Renamed 1');
+        $posts[1]->setName('Renamed 1!');
+        $posts[2]->setName('Renamed 1');
+        $insert = new PostUpdateSlug();
+        $insert->setName('Renamed 1');
+        $this->em->persist($insert);
+        $this->em->flush();
+        self::assertSame('renamed-1-1', $posts[0]->getSlug());
+        self::assertSame('renamed-1', $posts[1]->getSlug());
+        self::assertSame('renamed-1-2', $posts[2]->getSlug());
+        self::assertSame('renamed-1-3', $insert->getSlug());
+    }
+
+    public function testEarlierUpdateCannotConsumeTheSuffixOwnedByALaterUpdate(): void
+    {
+        $claimant = new PostUpdateSlug();
+        $claimant->setName('Other');
+        $base = new PostUpdateSlug();
+        $base->setName('Post');
+        $owner = new PostUpdateSlug();
+        $owner->setName('Post');
+        foreach ([$claimant, $base, $owner] as $post) {
+            $this->em->persist($post);
+        }
+        $this->em->flush();
+
+        $claimant->setName('Post');
+        $owner->setName('Post!');
+        $this->em->flush();
+        $this->em->clear();
+
+        self::assertSame('post-2', $this->em->find(PostUpdateSlug::class, $claimant->getId())->getSlug());
+        self::assertSame('post-1', $this->em->find(PostUpdateSlug::class, $owner->getId())->getSlug());
+    }
+
+    public function testAssignedNumericStringIdentifierDoesNotJumpTheUpdateQueue(): void
+    {
+        $first = new PostAssignedId(1, 'First');
+        $second = new PostAssignedId('2', 'Second');
+        $this->em->persist($first);
+        $this->em->persist($second);
+        $this->em->flush();
+
+        $first->name = 'Same';
+        $second->name = 'Same';
+        $this->em->flush();
+
+        self::assertSame('same', $first->slug);
+        self::assertSame('same-1', $second->slug);
+    }
+
+    public function testDenseCollisionsAreStillCheckedTogetherAfterTwoRounds(): void
+    {
+        foreach (\range(0, 99) as $i) {
+            foreach (['', '-1', '-2', '-3', '-4'] as $suffix) {
+                $this->tiny('x'.$i.$suffix);
+            }
+        }
+        $this->em->flush();
+
+        $posts = [];
+        foreach (\range(0, 99) as $i) {
+            $posts[] = $this->tiny('x'.$i);
+        }
+        QueryLog::$statements = [];
+        $this->em->flush();
+        self::assertCount(6, $this->selects());
+        foreach ($posts as $i => $post) {
+            self::assertSame('x'.$i.'-5', $post->getSlug());
+        }
     }
 
     public function testOneLookupForOneHundredFreshSlugs(): void
