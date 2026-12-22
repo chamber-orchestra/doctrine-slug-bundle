@@ -163,6 +163,18 @@ class SlugSubscriber extends AbstractDoctrineListener
                 $qb->select('n.'.$fieldName.' as slug')
                     ->where($qb->expr()->in('n.'.$fieldName, ':candidates'))
                     ->setParameter('candidates', $free, ArrayParameterType::STRING);
+                $uow = $em->getUnitOfWork();
+                if ($uow->isScheduledForUpdate($entity)) {
+                    // Exclude only this row, including when the identifier spans multiple fields.
+                    $meta = $em->getClassMetadata($class);
+                    $other = $qb->expr()->orX();
+                    foreach ($uow->getEntityIdentifier($entity) as $field => $value) {
+                        $parameter = 'current_'.$field;
+                        $other->add($qb->expr()->neq('n.'.$field, ':'.$parameter));
+                        $qb->setParameter($parameter, $value, $meta->getTypeOfField($field));
+                    }
+                    $qb->andWhere($other);
+                }
                 /** @var list<string> $rows */
                 $rows = \array_column($qb->getQuery()->getArrayResult(), 'slug');
                 $found = \array_flip($rows);

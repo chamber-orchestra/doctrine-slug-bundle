@@ -106,6 +106,48 @@ final class SlugSubscriberWorkflowTest extends KernelTestCase
         self::assertSame('updated-title', $post->getSlug());
     }
 
+    public function testUnchangedNormalizedSlugKeepsItsOwnValueOnUpdate(): void
+    {
+        $post = new PostUpdateSlug();
+        $post->setName('Hello World');
+        $this->em->persist($post);
+        $this->em->flush();
+
+        $post->setName('Hello World!');
+        QueryLog::$statements = [];
+        $this->em->flush();
+        self::assertSame('hello-world', $post->getSlug());
+        self::assertCount(1, \array_filter(QueryLog::$statements, static fn (array $q): bool => \str_starts_with($q['sql'], 'SELECT')));
+
+        $id = $post->getId();
+        $this->em->clear();
+        self::assertSame('hello-world', $this->em->find(PostUpdateSlug::class, $id)->getSlug());
+    }
+
+    public function testUpdateKeepsItsSuffixButStillChecksOtherRowsAndNewSlugs(): void
+    {
+        $first = new PostUpdateSlug();
+        $first->setName('Hello World');
+        $second = new PostUpdateSlug();
+        $second->setName('Other');
+        $this->em->persist($first);
+        $this->em->persist($second);
+        $this->em->flush();
+
+        $second->setName('Hello World');
+        $this->em->flush();
+        self::assertSame('hello-world-1', $second->getSlug());
+
+        $second->setName('Hello World!');
+        $third = new PostUpdateSlug();
+        $third->setName('Hello World');
+        $this->em->persist($third);
+        $this->em->flush();
+        self::assertSame('hello-world', $first->getSlug());
+        self::assertSame('hello-world-1', $second->getSlug());
+        self::assertSame('hello-world-2', $third->getSlug());
+    }
+
     public function testSlugUniquenessTrimsToLength(): void
     {
         $first = new PostShortSlug();
