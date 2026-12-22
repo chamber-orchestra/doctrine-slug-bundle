@@ -278,6 +278,67 @@ final class SlugSubscriberWorkflowTest extends KernelTestCase
         self::assertCount(100, $this->selects()[0]['params']);
     }
 
+    public function testOneHundredOccupiedBasesShareTheirFirstSuffixLookup(): void
+    {
+        for ($i = 0; $i < 100; ++$i) {
+            $this->tiny('x'.$i);
+        }
+        $this->em->flush();
+
+        $posts = [];
+        for ($i = 0; $i < 100; ++$i) {
+            $posts[] = $this->tiny('x'.$i);
+        }
+        QueryLog::$statements = [];
+        $this->em->flush();
+
+        self::assertCount(2, $this->selects());
+        self::assertCount(100, $this->selects()[1]['params']);
+        foreach ($posts as $i => $post) {
+            self::assertSame('x'.$i.'-1', $post->getSlug());
+        }
+    }
+
+    public function testExistingFirstSuffixUsesOneExtraRoundForAllNumericBases(): void
+    {
+        for ($i = 0; $i < 100; ++$i) {
+            $this->tiny((string) $i);
+            $this->tiny($i.'-1');
+        }
+        $this->em->flush();
+
+        $posts = [];
+        for ($i = 0; $i < 100; ++$i) {
+            $posts[] = $this->tiny((string) $i);
+        }
+        QueryLog::$statements = [];
+        $this->em->flush();
+
+        self::assertCount(3, $this->selects());
+        self::assertSame(
+            \array_map(static fn (int $i): string => $i.'-2', \range(0, 99)),
+            \array_map(static fn (PostTinySlug $post): string => $post->getSlug(), $posts),
+        );
+    }
+
+    public function testSuffixGapsAndOverlappingTruncatedPrefixesKeepInsertionOrder(): void
+    {
+        foreach (['abcde', 'abcdf', 'abc-1', 'abc-3', 'abc-4'] as $name) {
+            $this->tiny($name);
+        }
+        $this->em->flush();
+
+        $posts = [];
+        foreach (['abcde', 'abcdf', 'abcde', 'abc-2', 'abcdf'] as $name) {
+            $posts[] = $this->tiny($name);
+        }
+        $this->em->flush();
+        self::assertSame(
+            ['abc-2', 'abc-5', 'abc-6', 'abc-7', 'abc-8'],
+            \array_map(static fn (PostTinySlug $post): string => $post->getSlug(), $posts),
+        );
+    }
+
     public function testRepeatedInsertsShareSuffixLookupsAndResetAfterFlush(): void
     {
         $this->tiny('x');
@@ -291,7 +352,7 @@ final class SlugSubscriberWorkflowTest extends KernelTestCase
         $this->em->flush();
         self::assertSame('x-1', $posts[0]->getSlug());
         self::assertSame('x-100', $posts[99]->getSlug());
-        self::assertLessThanOrEqual(5, \count($this->selects()));
+        self::assertCount(2, $this->selects());
 
         $next = $this->tiny('x');
         $this->tiny('other');

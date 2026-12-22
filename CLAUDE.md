@@ -20,7 +20,7 @@ The slug lifecycle flows through these layers:
 
 1. **Mapping** (`src/Mapping/`) — `SlugDriver` reads `#[Slug]` attributes from entity properties, validates constraints (source exists, column is unique, nullable consistency), and produces `SlugConfiguration` metadata.
 2. **Generation** (`src/Slug/Generator/`) — `StringGenerator` implements `GeneratorInterface`, delegates to Symfony's `SluggerInterface` for lowercasing/formatting, and handles length truncation.
-3. **Persistence** (`src/EventSubscriber/SlugSubscriber.php`) — Doctrine listener on `onFlush`/`postFlush` that generates slugs on insert (and optionally on update). Group single-field inserts in batches of up to 256 per class. Preserve insertion order when resolving suffixes, isolate candidate lookups per batch, and exclude only the current identifier on updates. Keep the database unique constraint for concurrent writes.
+3. **Persistence** (`src/EventSubscriber/SlugSubscriber.php`) — Doctrine listener on `onFlush`/`postFlush` that generates slugs on insert (and optionally on update). Group single-field inserts in batches of up to 256 per class. Prefetch up to two rounds of suffixes per batch. Reserve them only in insertion order, resume at the next suffix for repeated names, and exclude only the current identifier on updates. Keep the database unique constraint for concurrent writes.
 
 Supporting pieces:
 - `SlugTrait` (`src/Entity/`) — reusable trait providing `$name`, `$slug`, and accessors with pre-configured `#[Slug(source: 'name')]`.

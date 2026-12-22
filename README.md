@@ -131,8 +131,12 @@ composer cs-check   # Verify code style (dry-run)
 
 During `onFlush`, inserts with one slug mapping share an indexed `IN` lookup for up to 256
 preferred slugs per entity class. For example, 100 new posts with distinct, unused slugs
-need one uniqueness query. Larger flushes continue in batches. Collisions trigger additional
-lookups for suffixes in insertion order, including truncated candidates such as `abcdefgh-1`
+need one uniqueness query. Larger flushes continue in batches. The first two rounds of
+suffix checks also share lookups. If 100 distinct preferred slugs are all in use and
+their first suffixes are free, the flush needs two uniqueness queries. If all first
+suffixes are also occupied but the second choices are free, it needs three. Deeper
+collisions use growing candidate windows. Suffixes are assigned in insertion order,
+including truncated candidates such as `abcdefgh-1`
 for a `length: 10` column. Updates exclude their own identifier, including composite keys.
 Multiple slug mappings on one entity are resolved in mapping order.
 

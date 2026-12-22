@@ -143,22 +143,98 @@ class SlugSubscriber extends AbstractDoctrineListener
     private function assignBatch(EntityManagerInterface $em, string $class, array $items): void
     {
         $field = $items[0][1]['fieldName'];
-        $preferredSlugs = \array_values(\array_unique(\array_column($items, 2)));
+        $bases = \array_column($items, 2);
+        $preferredSlugs = \array_values(\array_unique($bases));
         $found = $this->findTaken($em, $class, $field, $preferredSlugs);
         $uow = $em->getUnitOfWork();
         $checked = [];
+        $next = [];
+        if ([] !== $found || \count($preferredSlugs) !== \count($items) || isset($this->persisted[$class][$field])) {
+            $checked = $this->prefetchSuffixes($em, $class, $items[0][1], $bases, $found);
+        }
         foreach ($items as [$args, $mapping, $preferred]) {
             // Bound the extra cache even when every preferred slug has a long collision chain.
             if (\count($checked) > self::MAX_ITERATIONS) {
                 $checked = [];
             }
             // Resolve collisions in insertion order: an earlier suffix can take a later preferred slug.
-            $slug = isset($found[$preferred]) || isset($this->persisted[$class][$field][$preferred])
-                ? $this->makeUniqueSlug($em, $args->entity, $mapping, $preferred, $checked)
-                : $preferred;
+            $slug = $preferred;
+            if (isset($found[$preferred]) || isset($this->persisted[$class][$field][$preferred])) {
+                $next[$preferred] ??= 1;
+                $slug = $this->makeUniqueSlug($em, $args->entity, $mapping, $preferred, $checked, $next[$preferred]);
+            }
             $this->setFieldValue($em, $args->entity, $field, $slug);
             $uow->recomputeSingleEntityChangeSet($args->getClassMetadata(), $args->entity);
         }
+    }
+
+    /**
+     * Prefetch one suffix per expected collision together, without reserving it.
+     * The second round checks the next choices if the first ones were taken.
+     * Longer chains use the existing exponentially growing lookup windows.
+     *
+     * @param class-string            $class
+     * @param SlugMapping             $mapping
+     * @param list<string>            $preferred
+     * @param array<int|string, true> $found
+     *
+     * @return array<int|string, bool>
+     */
+    private function prefetchSuffixes(EntityManagerInterface $em, string $class, array $mapping, array $preferred, array $found): array
+    {
+        $field = $mapping['fieldName'];
+        $pending = [];
+        foreach ($preferred as $base) {
+            if (isset($found[$base]) || isset($this->persisted[$class][$field][$base])) {
+                $pending[] = $base;
+            }
+            $found[$base] = true;
+        }
+
+        $checked = [];
+        $offsets = [];
+        for ($round = 0; $round < 2 && [] !== $pending; ++$round) {
+            $suffixes = [];
+            foreach ($pending as $key => $base) {
+                $offsets[$base] ??= 0;
+                $candidate = self::candidate($base, $mapping, ++$offsets[$base]);
+                if (null !== $candidate) {
+                    $suffixes[$key] = $candidate;
+                }
+            }
+            if ([] === $suffixes) {
+                break;
+            }
+            $blocked = $this->findTaken($em, $class, $field, \array_values(\array_unique($suffixes)));
+            $retry = [];
+            foreach ($suffixes as $key => $candidate) {
+                $checked[$candidate] = isset($blocked[$candidate]);
+                if ($checked[$candidate] || isset($this->persisted[$class][$field][$candidate])) {
+                    $retry[] = $pending[$key];
+                }
+            }
+            $pending = $retry;
+        }
+
+        return $checked;
+    }
+
+    /** @param SlugMapping $mapping */
+    private static function candidate(string $base, array $mapping, int $index): ?string
+    {
+        $suffix = 0 === $index ? '' : $mapping['separator'].$index;
+        $length = $mapping['length'];
+        if (null !== $length) {
+            $available = $length - \mb_strlen($suffix);
+            if ($available < 0) {
+                return null;
+            }
+            if (\mb_strlen($base) > $available) {
+                return \mb_substr($base, 0, $available).$suffix;
+            }
+        }
+
+        return $base.$suffix;
     }
 
     /**
@@ -179,9 +255,16 @@ class SlugSubscriber extends AbstractDoctrineListener
     /**
      * @param SlugMapping             $mapping
      * @param array<int|string, bool> $checked Database occupancy shared only by inserts of the same class and field
+     * @param int                     $next    Lowest index not yet consumed by this base in the batch
      */
-    private function makeUniqueSlug(EntityManagerInterface $em, object $entity, array $mapping, string $preferredSlug, array &$checked = []): string
-    {
+    private function makeUniqueSlug(
+        EntityManagerInterface $em,
+        object $entity,
+        array $mapping,
+        string $preferredSlug,
+        array &$checked = [],
+        int &$next = 0,
+    ): string {
         $fieldName = $mapping['fieldName'];
         $length = $mapping['length'];
         $class = RealClass::of($entity);
@@ -190,27 +273,32 @@ class SlugSubscriber extends AbstractDoctrineListener
         // Look up the real candidates (preferred, then suffixed ones) in growing batches with an indexable
         // equality IN (...); a prefix LIKE degenerates to '%' on short columns and loads the whole column.
         $maxIterations = self::MAX_ITERATIONS;
-        $i = 0;
+        $i = $next;
         $size = 8;
         while ($i <= $maxIterations) {
             $batch = [];
             $tooShort = null;
             for ($n = 0; $n < $size && $i <= $maxIterations; ++$n, ++$i) {
-                $suffix = $i > 0 ? $mapping['separator'].$i : '';
-                if (null !== $length && \mb_strlen($suffix) > $length) {
-                    $tooShort = $suffix;
+                $candidate = self::candidate($preferredSlug, $mapping, $i);
+                if (null === $candidate) {
+                    $tooShort = $mapping['separator'].$i;
                     break;
                 }
-                $candidate = $preferredSlug.$suffix;
-                if (null !== $length && \mb_strlen($candidate) > $length) {
-                    $candidate = \mb_substr($preferredSlug, 0, \mb_strlen($preferredSlug) - (\mb_strlen($candidate) - $length)).$suffix;
+                if (isset($taken[$candidate]) || ($checked[$candidate] ?? false)) {
+                    continue;
                 }
-                $batch[] = $candidate;
+                // A previously verified candidate is usable once all earlier ones are taken.
+                if ([] === $batch && isset($checked[$candidate])) {
+                    $next = $i + 1;
+
+                    return $candidate;
+                }
+                $batch[$i] = $candidate;
             }
 
             $unknown = [];
             foreach ($batch as $candidate) {
-                if (!isset($taken[$candidate]) && !isset($checked[$candidate])) {
+                if (!isset($checked[$candidate])) {
                     $unknown[] = $candidate;
                 }
             }
@@ -220,8 +308,10 @@ class SlugSubscriber extends AbstractDoctrineListener
                     $checked[$candidate] = isset($found[$candidate]);
                 }
             }
-            foreach ($batch as $candidate) {
-                if (!isset($taken[$candidate]) && !$checked[$candidate]) {
+            foreach ($batch as $index => $candidate) {
+                if (!$checked[$candidate]) {
+                    $next = $index + 1;
+
                     return $candidate;
                 }
             }
