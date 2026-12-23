@@ -11,6 +11,12 @@
 
 A Symfony bundle that automatically generates unique, URL-friendly slugs for Doctrine ORM entities using native PHP 8 attributes. Slugs are created on persist and optionally regenerated on update, with built-in collision resolution (`hello-world`, `hello-world-1`, `hello-world-2`, ...).
 
+## 8.2.2 — Batched uniqueness checks
+
+The subscriber checks preferred slugs and occupied suffixes in batches. Updates exclude the current row by identifier. In a batch of 100 distinct available names the subscriber uses a single lookup for the preferred slugs.
+
+[Changes since v8.2.1](https://github.com/chamber-orchestra/doctrine-slug-bundle/compare/v8.2.1...v8.2.2)
+
 ## Features
 
 - Declarative configuration via `#[Slug]` PHP attribute

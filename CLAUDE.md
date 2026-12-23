@@ -40,3 +40,7 @@ Supporting pieces:
 - PSR-12 formatting: 4-space indents, braces on next line, one class per file.
 - PSR-4 autoloading: `ChamberOrchestra\DoctrineSlugBundle\` → `src/`, `Tests\` → `tests/`.
 - Apache 2.0 copyright header block on all source files.
+
+## Regression checks for 8.2.2
+
+Run `SlugSubscriberWorkflowTest` against a dedicated `SLUG_TEST_DATABASE_URL`. Cover repeated names, truncated prefixes, gaps in suffixes and updates retaining their slug. Reset candidate state after every flush.
